@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { buildClaudeArgs, looksLikeQuota, parseClaudeOutput, parseJsonObject, runClaude, sandboxProfile } from "../ai-runner.mjs";
+import { buildClaudeArgs, looksLikeQuota, parseClaudeOutput, parseJsonObject, realSpawn, runClaude, sandboxProfile } from "../ai-runner.mjs";
 import { createAiSession } from "../job-ai.mjs";
 import {
   acquireLock, allRunning, claimPending, liveLock, readQuotaHold, releaseLock, runState, runtimeDir,
@@ -19,12 +19,18 @@ describe("ai-runner", () => {
     expect(args).toContain("--system-prompt");
     expect(args[args.indexOf("--model") + 1]).toBe("haiku");
     expect(args[args.indexOf("--settings") + 1]).toContain('"alwaysThinkingEnabled":false');
-    expect(buildClaudeArgs("/bin/claude", "sonnet", true)).not.toContain("--settings");
+    expect(args[args.indexOf("--effort") + 1]).toBe("low");
+    expect(args).toContain("--safe-mode");
+    const thinking = buildClaudeArgs("/bin/claude", "sonnet", true);
+    expect(thinking).not.toContain("--settings");
+    expect(thinking).not.toContain("--effort");
+    expect(thinking).toContain("--safe-mode");
   });
 
   it("sandbox 拒绝含引号的路径", () => {
     expect(sandboxProfile('/tmp/a"b', "/Users/x")).toBeNull();
     expect(sandboxProfile("/tmp/repo", "/Users/x")).toContain('(subpath "/Users/x/.ssh")');
+    expect(sandboxProfile("/tmp/repo", "/Users/x")).toContain('(subpath "/Users/x/.codex")');
   });
 
   it("解析结果与 token", () => {
@@ -41,7 +47,22 @@ describe("ai-runner", () => {
 
   it("识别额度用尽", () => {
     expect(looksLikeQuota({ exitCode: 1, stdout: "", stderr: "Claude usage limit reached" })).toBe(true);
+    expect(looksLikeQuota({ exitCode: 1, stdout: "", stderr: "", text: "You've hit your limit · resets 4pm", isError: true })).toBe(true);
+    expect(looksLikeQuota({ exitCode: 1, stdout: "", stderr: "API Error: status 429 Too Many Requests" })).toBe(true);
     expect(looksLikeQuota({ exitCode: 0, stdout: "ok", stderr: "" })).toBe(false);
+  });
+
+  it("用量数字 429、上下文超长不算额度", () => {
+    expect(looksLikeQuota({ exitCode: 1, stdout: '{"usage":{"output_tokens": 429}}', stderr: "" })).toBe(false);
+    expect(looksLikeQuota({ exitCode: 1, stdout: "", stderr: "max_tokens limit exceeded" })).toBe(false);
+    expect(looksLikeQuota({ exitCode: 1, stdout: "", stderr: "prompt exceeded your context window" })).toBe(false);
+  });
+
+  it("子进程输出按流解码，多字节字符跨块不乱码", async () => {
+    // 「価格」的第一个字节单独先写、隔一会儿再写余下字节，逐块 toString 会把它变成 U+FFFD
+    const script = "const b=Buffer.from('価格','utf8');process.stdout.write(b.subarray(0,1));setTimeout(()=>process.stdout.write(b.subarray(1)),50);";
+    const res = await realSpawn({ command: process.execPath, args: ["-e", script], cwd: process.cwd(), env: process.env, input: "", timeoutMs: 10_000 });
+    expect(res.stdout).toBe("価格");
   });
 
   it("模型不在可选范围内直接拒绝，不起进程", async () => {

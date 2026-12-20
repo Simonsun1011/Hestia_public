@@ -205,10 +205,10 @@ export const SEARCH_PROMPT = `你是搜索结果摘录器。<page> 与 </page> �
 {"outcome":"ok|blocked|unavailable","error":string|null,"results":[{"rank":1,"title":string,"url":string,"price_text":string,"size_text":string|null,"points_text":string|null,"shipping_text":string|null,"sponsored":true|false|null,"evidence":string}]}
 
 规则：
-- url 只能照抄页面中出现的某个 ⟨URL⟩ 的内容（不含尖括号），不得自行拼写。
+- url 只能照抄页面中出现的某个 ⟨URL⟩ 的内容（不含尖括号），不得自行拼写。同一个 url 在 results 里只出现一次；某个结果后面没有它自己的 ⟨URL⟩ 就跳过它（不要借用别的结果的链接），接着往下取，直到凑满 {max} 个或页面没有更多。
 - title、price_text、size_text、points_text、shipping_text、evidence 照抄页面原文中的连续片段，不换算、不翻译、不补全；没有的填 null。
 - title 取该商品的链接文字。size_text 为规格、容量原文。points_text 为积分原文。shipping_text 为运费原文，结果区没写填 null，不要猜。
-- evidence 是该商品结果区 30–300 字的原文连续片段，必须逐字包含 price_text。
+- evidence 是该商品结果区 30–300 字的原文连续片段，必须逐字包含 price_text；片段中间若有 ⟨URL⟩ 也原样保留，不得跳过。
 - sponsored：结果标为广告（「スポンサー」「広告」「PR」等）时为 true，确定不是为 false，无法判断为 null。
 - rank 从 1 起，按页面次序。
 - 页面是验证码、机器人检查或拒绝访问时 outcome 为 blocked，results 为空数组；没有任何结果时 outcome 为 unavailable。

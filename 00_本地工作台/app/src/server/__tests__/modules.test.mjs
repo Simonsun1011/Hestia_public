@@ -9,7 +9,7 @@ import {
 } from "../workbench-prices.mjs";
 import { dedupeEvents, parseSources, runEvents, salvageEvents, validateListOutput } from "../workbench-events-collect.mjs";
 import { checkGuide } from "../workbench-events-guide.mjs";
-import { modelFamily, parseClaudeSession, readUsage } from "../workbench-usage.mjs";
+import { modelFamily, parseClaudeSession, parseClaudeSessionFile, readUsage } from "../workbench-usage.mjs";
 import { ageLabel, readPets } from "../workbench-pets.mjs";
 import { readReceipts } from "../job-runtime.mjs";
 import { readJapanActivities, writeJapanActivityInterest } from "../workbench-japan-activities.mjs";
@@ -183,6 +183,16 @@ describe("Token 统计", () => {
     expect(parsed.messages.size).toBe(1);
     expect(parsed.messages.get("m1")).toMatchObject({ input: 10, output: 50 });
     expect(modelFamily("claude-haiku-4-5-20251001")).toBe("Haiku");
+  });
+
+  it("会话日志逐行流式读，读不到的文件当作空", async () => {
+    const projects = await tempRoot();
+    const line = JSON.stringify({ type: "assistant", cwd: "/p", timestamp: "2026-10-10T01:00:00Z", message: { id: "m1", model: "claude-haiku-5-5", usage: { input_tokens: 3, output_tokens: 4 } } });
+    await writeFile(projects, "proj/s.jsonl", `坏行\r\n${line}\r\n`);
+    const parsed = await parseClaudeSessionFile(path.join(projects, "proj/s.jsonl"));
+    expect(parsed.cwd).toBe("/p");
+    expect(parsed.messages.get("m1")).toMatchObject({ input: 3, output: 4 });
+    expect((await parseClaudeSessionFile(path.join(projects, "nope.jsonl"))).messages.size).toBe(0);
   });
 
   it("汇总会话日志与后台任务账本", async () => {

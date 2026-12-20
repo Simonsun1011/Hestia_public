@@ -8,11 +8,13 @@
  *    后台任务不留会话，所以不会和第 1 项重复。
  *
  * 不折算金额（订阅制按额度算，不按金额）。给出最近 5 小时与 7 天的用量，方便看会不会碰到订阅的用量上限。
- * 结果按文件 mtime 缓存在内存里，没变的日志不重读。
+ * 结果按文件 mtime 缓存在内存里，没变的日志不重读。日志逐行流式读：长会话的日志可以有几百 MB，整份读成字符串会报 Invalid string length。
  */
+import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 
 import { runtimeDir, todayTokyo, addDays } from "./job-runtime.mjs";
 
@@ -28,24 +30,24 @@ function num(value) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
 
-/** 一份会话日志 → { cwd, messages: Map<id, {ts, model, input, output, cache_read, cache_write}> }。坏行跳过。 */
-export function parseClaudeSession(text) {
+/** 逐行累加一份会话日志。返回 { add(line), result() }。 */
+function sessionParser() {
   const messages = new Map();
   let cwd = null;
-  for (const line of String(text).split("\n")) {
-    if (!line.trim()) continue;
+  const add = (line) => {
+    if (!line.trim()) return;
     let row;
     try {
       row = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
-    if (!cwd && typeof row.cwd === "string") cwd = row.cwd;
-    if (row.type !== "assistant") continue;
+    if (!cwd && typeof row?.cwd === "string") cwd = row.cwd;
+    if (row?.type !== "assistant") return;
     const msg = row.message;
     const usage = msg?.usage;
     const id = typeof msg?.id === "string" ? msg.id : null;
-    if (!id || !usage || typeof usage !== "object") continue;
+    if (!id || !usage || typeof usage !== "object") return;
     const next = {
       ts: typeof row.timestamp === "string" ? row.timestamp : "",
       model: typeof msg.model === "string" ? msg.model : null,
@@ -57,8 +59,30 @@ export function parseClaudeSession(text) {
     const prev = messages.get(id);
     if (!prev) messages.set(id, next);
     else for (const kind of KINDS) prev[kind] = Math.max(prev[kind], next[kind]);
+  };
+  return { add, result: () => ({ cwd, messages }) };
+}
+
+/** 一份会话日志 → { cwd, messages: Map<id, {ts, model, input, output, cache_read, cache_write}> }。坏行跳过。 */
+export function parseClaudeSession(text) {
+  const parser = sessionParser();
+  for (const line of String(text).split("\n")) parser.add(line);
+  return parser.result();
+}
+
+/** 同 parseClaudeSession，但逐行流式读文件，不把整份日志读进内存。读不了的文件当作空。 */
+export async function parseClaudeSessionFile(file) {
+  const parser = sessionParser();
+  try {
+    const input = createReadStream(file, { encoding: "utf8" });
+    const lines = readline.createInterface({ input, crlfDelay: Infinity });
+    // 读流出错时结束逐行读取，不让错误悬空
+    input.on("error", () => lines.close());
+    for await (const line of lines) parser.add(line);
+  } catch {
+    /* 读到一半出错：保留已读到的部分 */
   }
-  return { cwd, messages };
+  return parser.result();
 }
 
 async function walkJsonl(dir, cutoffMs) {
@@ -90,8 +114,7 @@ async function claudeMessages(projectsRoot, cutoffMs) {
   for (const item of files) {
     let entry = cache.get(item.file);
     if (!entry || entry.size !== item.size || entry.mtimeMs !== item.mtimeMs) {
-      const text = await fs.readFile(item.file, "utf8").catch(() => "");
-      entry = { size: item.size, mtimeMs: item.mtimeMs, ...parseClaudeSession(text) };
+      entry = { size: item.size, mtimeMs: item.mtimeMs, ...(await parseClaudeSessionFile(item.file)) };
       cache.set(item.file, entry);
     }
     for (const [id, message] of entry.messages) {
