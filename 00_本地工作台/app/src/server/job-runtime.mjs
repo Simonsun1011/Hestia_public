@@ -245,7 +245,7 @@ export async function recordAiCall(root, entry) {
   const month = todayTokyo(now).slice(0, 7);
   const file = path.join(runtimeDir(root), "ai-calls", `${month}.jsonl`);
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const line = JSON.stringify({ ts: now.toISOString(), job: entry.job, model: entry.model || entry.requested || null, requested: entry.requested || null, ok: Boolean(entry.ok), ...entry.usage });
+  const line = JSON.stringify({ ts: now.toISOString(), job: entry.job, engine: entry.engine || "claude", model: entry.model || entry.requested || null, requested: entry.requested || null, ok: Boolean(entry.ok), ...entry.usage });
   await fs.appendFile(file, `${line}\n`, "utf8");
 }
 

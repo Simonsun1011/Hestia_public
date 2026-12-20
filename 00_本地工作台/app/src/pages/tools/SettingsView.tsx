@@ -1,15 +1,18 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, Plus, Save, X } from "lucide-react";
+import { AlertTriangle, ArrowUp, Plus, Save, X } from "lucide-react";
 
 import { Card, Kicker, fmtDateTime, jsonFetch } from "../../page-shared";
 import { ReceiptLine, RunButton, sendJson, type JobReceipt } from "./job-ui";
 
 type Model = "haiku" | "sonnet";
+type Engine = "codex" | "gemini";
+type Fallback = { engine: Engine; model: string };
 type JobId = "prices" | "events";
 type JobSetting = { enabled: boolean; mode: "daily" | "weekly"; weekday: string; times: string[] };
 type Settings = {
   pausedAll: boolean;
   models: { extract: Model; judge: Model };
+  fallbacks: Fallback[];
   jobs: Record<JobId, JobSetting>;
   events: { categories: string[] | null; standards: Record<string, string> };
 };
@@ -21,6 +24,7 @@ type SettingsPage = {
   categories: Array<{ key: string; label: string; criteria: string }>;
   sourceErrors: string[];
   claudeFound: boolean;
+  engines: Record<Engine, { found: boolean; models: string[] }>;
 };
 
 const WEEKDAYS: Array<[string, string]> = [["mon", "一"], ["tue", "二"], ["wed", "三"], ["thu", "四"], ["fri", "五"], ["sat", "六"], ["sun", "日"]];
@@ -35,6 +39,51 @@ function ModelSelect({ value, onChange, label, hint }: { value: Model; onChange:
       </select>
       <small>{hint}</small>
     </label>
+  );
+}
+
+const ENGINES: Engine[] = ["codex", "gemini"];
+const ENGINE_INFO: Record<Engine, { label: string; cli: string; placeholder: string }> = {
+  codex: { label: "Codex", cli: "codex", placeholder: "gpt-…" },
+  gemini: { label: "Gemini", cli: "agy（Antigravity CLI）", placeholder: "gemini-…" },
+};
+
+/** 备用模型：开着的按先后排在前面，没开的跟在后面。 */
+function FallbackList({ value, engines, onChange }: { value: Fallback[]; engines: SettingsPage["engines"]; onChange: (next: Fallback[]) => void }) {
+  const order: Engine[] = [...value.map((item) => item.engine), ...ENGINES.filter((engine) => !value.some((item) => item.engine === engine))];
+  const [typed, setTyped] = useState<Record<Engine, string>>({ codex: "", gemini: "" });
+  const defaultModel = (engine: Engine) => engines[engine].models[0] ?? typed[engine].trim();
+  return (
+    <div className="settings-fallbacks">
+      {order.map((engine) => {
+        const index = value.findIndex((item) => item.engine === engine);
+        const on = index >= 0;
+        const info = ENGINE_INFO[engine];
+        const { found, models } = engines[engine];
+        const current = on ? value[index].model : defaultModel(engine);
+        const options = current && !models.includes(current) ? [current, ...models] : models;
+        const setModel = (model: string) => {
+          if (on) onChange(value.map((item) => (item.engine === engine ? { ...item, model } : item)));
+          else setTyped({ ...typed, [engine]: model });
+        };
+        return (
+          <div key={engine} className={`settings-fallback${on ? " is-on" : ""}`}>
+            <label className="settings-switch">
+              <input type="checkbox" checked={on} disabled={!found || (!on && !current)} onChange={(event) => onChange(event.target.checked ? [...value, { engine, model: current }] : value.filter((item) => item.engine !== engine))} />
+              <strong>{on ? `第 ${index + 1} 备用 · ` : ""}{info.label}</strong>
+            </label>
+            {!found ? <small>没找到 {info.cli} 命令行</small> : options.length ? (
+              <select value={current} aria-label={`${info.label} 用的模型`} onChange={(event) => setModel(event.target.value)}>
+                {options.map((model) => <option key={model} value={model}>{model}</option>)}
+              </select>
+            ) : <input value={current} placeholder={info.placeholder} aria-label={`${info.label} 用的模型`} onChange={(event) => setModel(event.target.value.trim())} />}
+            {on && index > 0 ? (
+              <button type="button" className="ghost-button small" aria-label={`把 ${info.label} 提到前面`} onClick={() => onChange([value[index], ...value.filter((_, i) => i !== index)])}><ArrowUp size={13} />先用</button>
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -182,6 +231,11 @@ export default function SettingsView({ active }: { active: boolean }) {
           <ModelSelect label="摘录" hint="读网页、搜索词、同款判定" value={draft.models.extract} onChange={(extract) => setDraft({ ...draft, models: { ...draft.models, extract } })} />
           <ModelSelect label="判断" hint="买不买的建议、出门攻略" value={draft.models.judge} onChange={(judge) => setDraft({ ...draft, models: { ...draft.models, judge } })} />
         </div>
+        <div className="settings-fallback-head">
+          <strong>备用模型</strong>
+          <small>Claude 额度用尽、超时或出错时，本次余下的调用改用它们</small>
+        </div>
+        <FallbackList value={draft.fallbacks} engines={page.engines} onChange={(fallbacks) => setDraft({ ...draft, fallbacks })} />
       </Card>
 
       <Card className="settings-events">

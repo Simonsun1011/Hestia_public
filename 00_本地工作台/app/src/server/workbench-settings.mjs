@@ -1,5 +1,5 @@
 /**
- * 任务设置：每个后台任务开不开、什么时候跑、用哪个模型、活动采集勾选哪些类别与入选标准。
+ * 任务设置：每个后台任务开不开、什么时候跑、用哪个模型（含 Claude 失败时的备用模型）、活动采集勾选哪些类别与入选标准。
  *
  * 存在 00_本地工作台/设置/任务设置.json，由「实用工具 · 设置」写入。这是配置工具的文件，
  * 直接改、不留修改记录。写入走版本令牌（文件 mtime）：两台设备同时改，后到的一方被拒、提示刷新；
@@ -8,7 +8,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import { isModelChoice } from "./ai-runner.mjs";
+import { isFallbackModel, isModelChoice } from "./ai-runner.mjs";
 import { addDays, atomicWriteFile, todayTokyo, tokyoHm } from "./job-runtime.mjs";
 import { DIR_WORKBENCH } from "./vault-paths.mjs";
 
@@ -25,6 +25,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   pausedAll: false,
   /** extract：摘录、搜索词、同款判定这类低级任务；judge：买不买的建议、出门攻略。 */
   models: { extract: "haiku", judge: "sonnet" },
+  /** Claude 失败（额度、超时、出错）后按先后改用的备用模型；空表示不用。每家最多一项。 */
+  fallbacks: [],
   jobs: {
     prices: { enabled: true, mode: "daily", weekday: "mon", times: ["09:00"] },
     events: { enabled: true, mode: "weekly", weekday: "mon", times: ["07:00"] },
@@ -50,6 +52,20 @@ function normalizeJob(raw, fallback) {
   };
 }
 
+const FALLBACK_ENGINES = ["codex", "gemini"];
+
+/** 备用模型列表：只收 codex / gemini、模型名合法的项，每家留第一项。 */
+function normalizeFallbacks(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || !FALLBACK_ENGINES.includes(item.engine) || !isFallbackModel(item.engine, item.model)) continue;
+    if (out.some((existing) => existing.engine === item.engine)) continue;
+    out.push({ engine: item.engine, model: item.model });
+  }
+  return out;
+}
+
 /** 文件内容 → 完整设置。缺的项用默认值补齐，非法的项回到默认值。 */
 export function normalizeSettings(raw) {
   const doc = raw && typeof raw === "object" ? raw : {};
@@ -65,6 +81,7 @@ export function normalizeSettings(raw) {
       extract: isModelChoice(models.extract) ? models.extract : DEFAULT_SETTINGS.models.extract,
       judge: isModelChoice(models.judge) ? models.judge : DEFAULT_SETTINGS.models.judge,
     },
+    fallbacks: normalizeFallbacks(doc.fallbacks),
     jobs: Object.fromEntries(JOB_IDS.map((id) => [id, normalizeJob(doc.jobs?.[id], DEFAULT_SETTINGS.jobs[id])])),
     events: {
       categories: Array.isArray(events.categories) ? [...new Set(events.categories.filter((key) => typeof key === "string" && KEY_RE.test(key)))] : null,
@@ -97,6 +114,16 @@ export function validateSettingsInput(input) {
   if (typeof input.pausedAll !== "boolean") errors.push("pausedAll 须为 true/false");
   if (!isModelChoice(input.models?.extract)) errors.push("摘录模型只能选 haiku 或 sonnet");
   if (!isModelChoice(input.models?.judge)) errors.push("判断模型只能选 haiku 或 sonnet");
+  if (!Array.isArray(input.fallbacks)) errors.push("备用模型须为数组");
+  else {
+    const seen = new Set();
+    for (const item of input.fallbacks) {
+      if (!item || !FALLBACK_ENGINES.includes(item.engine)) { errors.push("备用模型只能是 codex 或 gemini"); continue; }
+      if (seen.has(item.engine)) errors.push(`备用模型重复：${item.engine}`);
+      seen.add(item.engine);
+      if (!isFallbackModel(item.engine, item.model)) errors.push(item.engine === "codex" ? "Codex 模型名须以 gpt- 开头" : "Gemini 模型名须以 gemini- 开头");
+    }
+  }
   for (const id of JOB_IDS) {
     const job = input.jobs?.[id];
     if (!job || typeof job !== "object") { errors.push(`缺少 ${JOB_LABELS[id]} 的设置`); continue; }

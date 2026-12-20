@@ -9,7 +9,7 @@ import {
 } from "../workbench-prices.mjs";
 import { dedupeEvents, parseSources, runEvents, salvageEvents, validateListOutput } from "../workbench-events-collect.mjs";
 import { checkGuide } from "../workbench-events-guide.mjs";
-import { modelFamily, parseClaudeSession, parseClaudeSessionFile, readUsage } from "../workbench-usage.mjs";
+import { modelFamily, parseAgySession, parseClaudeSession, parseClaudeSessionFile, parseCodexSession, readUsage } from "../workbench-usage.mjs";
 import { ageLabel, readPets } from "../workbench-pets.mjs";
 import { readReceipts } from "../job-runtime.mjs";
 import { readJapanActivities, writeJapanActivityInterest } from "../workbench-japan-activities.mjs";
@@ -202,11 +202,65 @@ describe("Token 统计", () => {
     await writeFile(projects, "proj/s1.jsonl", `${row}\n`);
     await writeFile(projects, "proj/s2.jsonl", `${row}\n`);
     await writeFile(root, "00_本地工作台/运行状态/ai-calls/2026-10.jsonl", `${JSON.stringify({ ts: "2026-10-10T02:00:00Z", job: "prices", model: "claude-haiku-4-5", input: 50, output: 5, cache_read: 0, cache_write: 0 })}\n`);
-    const usage = await readUsage(root, new Date("2026-10-10T12:00:00+09:00"), { projectsRoot: projects });
+    const usage = await readUsage(root, new Date("2026-10-10T12:00:00+09:00"), { projectsRoot: projects, codexHome: path.join(projects, "无"), agyRoot: path.join(projects, "无") });
     expect(usage.windows.today.total).toBe(165);
     expect(usage.byModel.map((m) => m.model)).toEqual(["Opus", "Haiku"]);
     expect(usage.byJob[0]).toMatchObject({ job: "价格追踪", total: 55 });
     expect(usage.byProject.map((p) => p.project)).toContain("demo");
+  });
+
+  it("Codex 会话：累计用量逐次取差值，input 拆出缓存命中", () => {
+    const tc = (ordinal, input, cached, output) => JSON.stringify({ timestamp: "2026-10-10T01:00:00Z", ordinal, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output } } } });
+    const text = [
+      JSON.stringify({ type: "session_meta", payload: { id: "s1", cwd: "/Users/x/Code/demo" } }),
+      JSON.stringify({ type: "turn_context", payload: { model: "gpt-6-luna" } }),
+      tc(1, 1000, 400, 50), tc(2, 1000, 400, 50), tc(3, 1500, 900, 80),
+    ].join("\n");
+    const parsed = parseCodexSession(text);
+    expect(parsed.cwd).toBe("/Users/x/Code/demo");
+    expect([...parsed.messages.values()]).toEqual([
+      expect.objectContaining({ model: "gpt-6-luna", input: 600, cache_read: 400, output: 50 }),
+      expect.objectContaining({ input: 0, cache_read: 500, output: 30 }),
+    ]);
+  });
+
+  it("Gemini（agy）会话：模型每一步一条", () => {
+    const step = (i) => JSON.stringify({ step_index: i, type: "PLANNER_RESPONSE", created_at: "2026-10-10T01:00:00Z", model: "gemini-4-neon-high", input_tokens: 100, cache_read_tokens: 20, output_tokens: 30 });
+    const parsed = parseAgySession([step(1), JSON.stringify({ type: "USER_INPUT" }), step(2)].join("\n"), "c1", "/w");
+    expect(parsed.messages.size).toBe(2);
+    expect([...parsed.messages.values()][0]).toMatchObject({ input: 100, cache_read: 20, output: 30, model: "gemini-4-neon-high" });
+  });
+
+  it("三家合计与按家筛选；后台任务自己的 agy 会话不重复计", async () => {
+    const root = await tempRoot();
+    const home = await tempRoot();
+    const ts = "2026-10-10T01:00:00Z";
+    await writeFile(home, "claude/p/s.jsonl", `${JSON.stringify({ type: "assistant", cwd: "/w/a", timestamp: ts, message: { id: "m1", model: "claude-sonnet-5-5", usage: { input_tokens: 100 } } })}\n`);
+    await writeFile(home, "codex/sessions/2026/10/10/rollout-a.jsonl", [
+      JSON.stringify({ type: "session_meta", payload: { id: "s1", cwd: "/w/b" } }),
+      JSON.stringify({ timestamp: ts, ordinal: 1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 300, cached_input_tokens: 100, output_tokens: 0 } } } }),
+    ].join("\n"));
+    const step = JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", created_at: ts, model: "gemini-4-neon-high", input_tokens: 40, output_tokens: 10 });
+    await writeFile(home, "agy/brain/c1/.system_generated/logs/transcript_full.jsonl", `${step}\n`);
+    await writeFile(home, "agy/brain/c2/.system_generated/logs/transcript_full.jsonl", `${step}\n`);
+    await writeFile(home, "agy/cache/conversation_metadata.json", JSON.stringify({ conversations: {
+      c1: { summary: { WorkspaceURIs: ["file:///w/c"] } },
+      c2: { summary: { WorkspaceURIs: ["file:///private/var/folders/x/T/infans-ai-agy-abc"] } },
+    } }));
+    await writeFile(root, "00_本地工作台/运行状态/ai-calls/2026-10.jsonl", `${JSON.stringify({ ts, job: "prices", engine: "gemini", model: "gemini-4-neon-low", input: 7, output: 3, cache_read: 0, cache_write: 0 })}\n`);
+    const opts = { projectsRoot: path.join(home, "claude"), codexHome: path.join(home, "codex"), agyRoot: path.join(home, "agy") };
+    const now = new Date("2026-10-10T12:00:00+09:00");
+    const all = await readUsage(root, now, opts);
+    expect(all.bySource).toEqual([
+      expect.objectContaining({ source: "Codex", total: 300 }),
+      expect.objectContaining({ source: "Claude", total: 100 }),
+      expect.objectContaining({ source: "Gemini", total: 60 }),
+    ]);
+    const gemini = await readUsage(root, now, { ...opts, source: "gemini" });
+    expect(gemini.windows.today.total).toBe(60);
+    expect(gemini.byProject.map((row) => row.project)).toEqual(["c", "Infans 后台任务"]);
+    expect(gemini.byJob[0]).toMatchObject({ job: "价格追踪", total: 10 });
+    expect(gemini.bySource).toHaveLength(3);
   });
 });
 

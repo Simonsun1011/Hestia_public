@@ -391,14 +391,14 @@ export async function runEvents(opts) {
       if (hash) stdHashes.set(c.key, hash);
     }
     const enabledKeys = enabled.map((c) => c.key);
-    ai = createAiSession({ root, job: JOB, runDir: runDir(root, JOB, runTagFor(start)), maxCalls: MAX_CALLS_PER_RUN, deadline: start.getTime() + RUN_BUDGET_MS, spawnImpl: opts.spawnImpl, sleep, now: clock });
+    ai = createAiSession({ root, job: JOB, runDir: runDir(root, JOB, runTagFor(start)), maxCalls: MAX_CALLS_PER_RUN, fallbacks: settings.fallbacks, deadline: start.getTime() + RUN_BUDGET_MS, spawnImpl: opts.spawnImpl, sleep, now: clock });
 
     const prev = await readEventsDerived(root);
     let events = (prev?.events ?? []).filter((event) => event.end_date >= today);
     const states = { ...(prev?.sources ?? {}) };
     saveNow = async () => {
       events = dedupeEvents(events).sort((a, b) => a.start_date.localeCompare(b.start_date) || a.title.localeCompare(b.title));
-      await atomicWriteJson(path.join(root, EVENTS_DERIVED_REL), { generated_at: startedAt, model, sources_file: EVENTS_SOURCES_REL, events, sources: states });
+      await atomicWriteJson(path.join(root, EVENTS_DERIVED_REL), { generated_at: startedAt, model: ai ? ai.currentModel(model) : model, sources_file: EVENTS_SOURCES_REL, events, sources: states });
     };
 
     const wanted = sources.filter((source) => source.categories.some((key) => enabledKeys.includes(key)));
@@ -481,7 +481,7 @@ export async function runEvents(opts) {
       failed.length ? `失败 ${failed.length} 个：${failed.slice(0, 3).join("；")}` : "",
       partial.length ? `截断 ${partial.length} 个` : "",
       ai.state.stopReason ?? "",
-      tokenSummary(ai.state.tokens),
+      tokenSummary(ai.state.tokens, ai.state.switches),
     ].filter(Boolean);
     if (wanted.length && okSources === 0) {
       outcome = "failed";

@@ -10,7 +10,7 @@ import { GUIDE_GLOBAL_KEY, guideKey } from "./workbench-events-guide.mjs";
 import {
   allRunning, claimPending, clearQuotaHold, readLastSlot, readQuotaHold, readReceipts, runState, spawnJob, writeLastSlot,
 } from "./job-runtime.mjs";
-import { claudeBin } from "./ai-runner.mjs";
+import { agyBin, claudeBin, codexBin, listCodexModels, listGeminiModels } from "./ai-runner.mjs";
 import { JOB_IDS, JOB_LABELS, dueSlot, nextSlot, readSettings, writeSettings } from "./workbench-settings.mjs";
 import { createRegistration, parseScope, readPricesPage, scopeKey, updateRegistration } from "./workbench-prices.mjs";
 import { readUsage } from "./workbench-usage.mjs";
@@ -58,8 +58,17 @@ export function startScheduler(root) {
   setTimeout(tick, 5_000).unref();
 }
 
-/** 设置页的完整数据。 */
-export async function readSettingsPage(root, now = new Date()) {
+/** 备用模型：命令行装没装、能选哪些模型（读模型清单不花额度）。 */
+export async function probeEngines() {
+  const [codexModels, geminiModels] = await Promise.all([codexBin() ? listCodexModels() : [], listGeminiModels(agyBin())]);
+  return {
+    codex: { found: Boolean(codexBin()), models: codexModels },
+    gemini: { found: Boolean(agyBin()), models: geminiModels },
+  };
+}
+
+/** 设置页的完整数据。probe 可替换（测试不起真实命令行）。 */
+export async function readSettingsPage(root, now = new Date(), probe = probeEngines) {
   const { settings, version } = await readSettings(root);
   const { categories, errors } = await readSources(root);
   const jobs = [];
@@ -70,21 +79,22 @@ export async function readSettingsPage(root, now = new Date()) {
       lastRun: receipts.at(-1) ?? null, nextRun: settings.pausedAll || !settings.jobs[id].enabled ? null : nextSlot(now, settings.jobs[id]),
     });
   }
-  return { settings, version, jobs, quotaHold: await readQuotaHold(root, now), categories, sourceErrors: errors, claudeFound: Boolean(claudeBin()) };
+  const engines = await probe();
+  return { settings, version, jobs, quotaHold: await readQuotaHold(root, now), categories, sourceErrors: errors, claudeFound: Boolean(claudeBin()), engines };
 }
 
 /**
  * 保存设置。改了时刻之后，把「已发起过的时刻」对齐到新设置下最近一个已到的时刻，
  * 新时刻只影响以后，不会因为改了时间就立刻补跑一次。
  */
-export async function saveSettings(root, body, now = new Date()) {
+export async function saveSettings(root, body, now = new Date(), probe = probeEngines) {
   const result = await writeSettings(root, body?.settings, body?.version ?? null);
   if (!result.ok) return result;
   for (const id of JOB_IDS) {
     const slot = dueSlot(now, result.settings.jobs[id]);
     if (slot) await writeLastSlot(root, id, slot);
   }
-  return { ok: true, page: await readSettingsPage(root, now) };
+  return { ok: true, page: await readSettingsPage(root, now, probe) };
 }
 
 /**
@@ -157,7 +167,7 @@ export async function handleJobsApi({ url, request, root, json }) {
   if (p === "/api/tools/jobs/run" && method === "POST") return send(await runNow(root, await readBody(request)));
   if (p === "/api/tools/quota-hold" && method === "DELETE") { await clearQuotaHold(root); json({ ok: true }); return true; }
   if (p === "/api/tools/japan-activities/guide" && method === "POST") return send(await startGuide(root, await readBody(request)));
-  if (p === "/api/tools/usage" && method === "GET") { json(await readUsage(root)); return true; }
+  if (p === "/api/tools/usage" && method === "GET") { json(await readUsage(root, new Date(), { source: url.searchParams.get("source") ?? undefined })); return true; }
   if (p === "/api/pets" && method === "GET") { json(await readPets(root)); return true; }
   if (p === "/api/tools/prices" && method === "GET") { json(await readPricesPage(root)); return true; }
   const create = /^\/api\/tools\/prices\/(items|searches)$/.exec(p);

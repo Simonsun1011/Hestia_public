@@ -162,7 +162,7 @@ export async function runGuide(opts) {
       return { outcome, message };
     }
     const page = htmlToText(fetched.html, { baseUrl: fetched.finalUrl, maxChars: PAGE_TEXT_MAX });
-    ai = createAiSession({ root, job: JOB, runDir: runDir(root, JOB, `${runTagFor(start)}-${key}`), maxCalls: 2, deadline: start.getTime() + 2 * GUIDE_TIMEOUT_MS, spawnImpl: opts.spawnImpl, now: clock });
+    ai = createAiSession({ root, job: JOB, runDir: runDir(root, JOB, `${runTagFor(start)}-${key}`), maxCalls: 3, fallbacks: settings.fallbacks, deadline: start.getTime() + 3 * GUIDE_TIMEOUT_MS, spawnImpl: opts.spawnImpl, now: clock });
     const activityJson = JSON.stringify({ name: opts.activity.name, date: opts.activity.dateLabel ?? "", place: opts.activity.place ?? "", cost: opts.activity.cost ?? "", url });
     const prompt = GUIDE_PROMPT.replace("{activity}", () => activityJson).replace("{page}", () => page.text);
     const body = await ai.call("guide", prompt, settings.models.judge, { json: false, timeoutMs: GUIDE_TIMEOUT_MS, thinking: true });
@@ -177,7 +177,7 @@ export async function runGuide(opts) {
     }
     const now = clock();
     const file = path.join(root, AI_GUIDES_REL, `${todayTokyo(now)}_${key.slice(6)}.md`);
-    await atomicWriteFile(file, guideFileText({ activity: { ...opts.activity, officialUrl: url }, body, model: settings.models.judge, now }));
+    await atomicWriteFile(file, guideFileText({ activity: { ...opts.activity, officialUrl: url }, body, model: ai.currentModel(settings.models.judge), now }));
     const check = await readAiGuides(root);
     if (!check.has(opts.activity.id)) {
       await fs.rm(file, { force: true });
@@ -185,7 +185,7 @@ export async function runGuide(opts) {
       return { outcome, message };
     }
     outcome = "ok";
-    message = [`已生成：${opts.activity.name}`, tokenSummary(ai.state.tokens)].filter(Boolean).join("；");
+    message = [`已生成：${opts.activity.name}`, tokenSummary(ai.state.tokens, ai.state.switches)].filter(Boolean).join("；");
     return { outcome, message };
   } catch (err) {
     message = `执行出错：${err instanceof Error ? err.message : String(err)}`;

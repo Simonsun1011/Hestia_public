@@ -2,14 +2,17 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { buildClaudeArgs, looksLikeQuota, parseClaudeOutput, parseJsonObject, realSpawn, runClaude, sandboxProfile } from "../ai-runner.mjs";
-import { createAiSession } from "../job-ai.mjs";
+import {
+  agyAgentMarkdown, buildAgyArgs, buildClaudeArgs, buildCodexArgs, looksLikeQuota, parseAgyOutput, parseClaudeOutput, parseCodexOutput,
+  parseJsonObject, realSpawn, runClaude, runModel, sandboxProfile,
+} from "../ai-runner.mjs";
+import { createAiSession, engineChain, tokenSummary } from "../job-ai.mjs";
 import {
   acquireLock, allRunning, claimPending, liveLock, readQuotaHold, releaseLock, runState, runtimeDir,
 } from "../job-runtime.mjs";
-import { dueSlot, nextSlot, readSettings, writeSettings, DEFAULT_SETTINGS } from "../workbench-settings.mjs";
+import { dueSlot, nextSlot, normalizeSettings, readSettings, validateSettingsInput, writeSettings, DEFAULT_SETTINGS } from "../workbench-settings.mjs";
 import { readSettingsPage, runNow, saveSettings, schedulerTick, startGuide } from "../workbench-jobs-api.mjs";
-import { fakeClaude, tempRoot } from "./helpers.mjs";
+import { agyStdout, codexStdout, fakeClaude, fakeEngines, tempRoot } from "./helpers.mjs";
 
 describe("ai-runner", () => {
   it("不给模型任何工具、换掉系统提示", () => {
@@ -78,6 +81,124 @@ describe("ai-runner", () => {
     expect(res.ok).toBe(true);
     expect(calls[0].input).toBe("页面文字");
     expect(calls[0].args).not.toContain("页面文字");
+  });
+});
+
+describe("备用模型的命令行", () => {
+  it("Codex：不读用户配置、不落会话、关掉连接器与命令工具，prompt 走 stdin", () => {
+    const args = buildCodexArgs("/bin/codex", "gpt-6-luna");
+    for (const flag of ["exec", "--json", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check"]) expect(args).toContain(flag);
+    expect(args.join(" ")).toContain("--disable apps");
+    expect(args.join(" ")).toContain("--disable shell_tool");
+    expect(args).toContain('web_search="disabled"');
+    expect(args).toContain('model_reasoning_effort="low"');
+    expect(buildCodexArgs("/bin/codex", "gpt-6-luna", true)).toContain('model_reasoning_effort="medium"');
+    expect(args.at(-1)).toBe("-");
+  });
+
+  it("Codex：解析回答与用量（input 含缓存命中，拆开）", () => {
+    expect(parseCodexOutput(codexStdout("好的"))).toEqual({ text: "好的", isError: false, usage: { input: 200, output: 30, cache_read: 100, cache_write: 0 } });
+    const failed = parseCodexOutput(JSON.stringify({ type: "turn.failed", error: { message: "You've hit your usage limit" } }));
+    expect(failed.isError).toBe(true);
+    expect(failed.text).toContain("usage limit");
+  });
+
+  it("Gemini：agent 只开 finish，settings 拒绝文件、网址、命令与 MCP", () => {
+    expect(agyAgentMarkdown("sys")).toContain("tools:\n  - finish\n---");
+    const args = buildAgyArgs("/bin/agy", "gemini-4-neon-low", "提示", 120_000);
+    expect(args[args.indexOf("--agent") + 1]).toBe("infans-text");
+    expect(args[args.indexOf("--settings") + 1]).toContain("command(*)");
+    expect(args[args.indexOf("--print-timeout") + 1]).toBe("120s");
+  });
+
+  it("Gemini：解析回答、用量与额度报错", () => {
+    expect(parseAgyOutput(agyStdout("好的"))).toEqual({ text: "好的", isError: false, usage: { input: 200, output: 40, cache_read: 50, cache_write: 0 } });
+    const raw = JSON.stringify({ status: "ERROR", response: "", error: "Individual quota reached. Resets in 10h2m52s.", usage: { input_tokens: 0 } });
+    const parsed = parseAgyOutput(raw);
+    expect(parsed.isError).toBe(true);
+    expect(looksLikeQuota({ exitCode: 3, stdout: raw, stderr: "", isError: true, text: parsed.text })).toBe(true);
+  });
+
+  it("沙箱：各家放行自己的登录目录，禁另外两家", () => {
+    const codex = sandboxProfile("/tmp/repo", "/Users/x", "codex");
+    expect(codex).not.toContain('"/Users/x/.codex"');
+    expect(codex).toContain('(subpath "/Users/x/.claude")');
+    expect(codex).toContain('.claude\\.json');
+    expect(codex).toContain('(subpath "/Users/x/.gemini")');
+    const gemini = sandboxProfile("/tmp/repo", "/Users/x", "gemini");
+    expect(gemini).not.toContain('"/Users/x/.gemini"');
+    expect(gemini).toContain('(subpath "/Users/x/.codex")');
+    expect(sandboxProfile("/tmp/repo", "/Users/x")).not.toContain('"/Users/x/.claude"');
+  });
+
+  it("runModel 按家分派，返回形状一致", async () => {
+    const fake = fakeEngines({ codex: ['{"a":1}'], gemini: ['{"b":2}'] });
+    const codex = await runModel({ engine: "codex", model: "gpt-6-luna", prompt: "页面", repoRoot: "/tmp/r", spawnImpl: fake.spawnImpl });
+    expect(codex).toMatchObject({ ok: true, text: '{"a":1}', engine: "codex", model: "gpt-6-luna" });
+    expect(fake.calls[0].input).toContain("页面");
+    const gemini = await runModel({ engine: "gemini", model: "gemini-4-neon-low", prompt: "页面", repoRoot: "/tmp/r", spawnImpl: fake.spawnImpl });
+    expect(gemini).toMatchObject({ ok: true, text: '{"b":2}', engine: "gemini" });
+    expect((await runModel({ engine: "codex", model: "haiku", prompt: "x", repoRoot: "/tmp/r", spawnImpl: fake.spawnImpl })).ok).toBe(false);
+  });
+});
+
+describe("job-ai 会话：备用模型", () => {
+  const session = async (replies, fallbacks, extra = {}) => {
+    const root = await tempRoot();
+    const fake = fakeEngines(replies);
+    const ai = createAiSession({ root, job: "prices", runDir: path.join(root, "run"), maxCalls: 8, deadline: Date.now() + 60_000, spawnImpl: fake.spawnImpl, sleep: async () => {}, fallbacks, ...extra });
+    return { root, ai, fake };
+  };
+  const quota = { raw: "", stderr: "You've hit your limit · resets 4pm", exitCode: 1 };
+
+  it("Claude 额度用尽：这一次改用 Codex 重发，余下调用直接用 Codex，不暂停定时任务", async () => {
+    const { root, ai, fake } = await session({ claude: [quota], codex: ['{"ok":1}'] }, [{ engine: "codex", model: "gpt-6-luna" }]);
+    expect(await ai.call("a", "p", "haiku")).toEqual({ ok: 1 });
+    expect(await ai.call("b", "p", "haiku")).toEqual({ ok: 1 });
+    expect(fake.calls.map((call) => call.engine)).toEqual(["claude", "codex", "codex"]);
+    expect(await readQuotaHold(root)).toBeNull();
+    expect(ai.state.switches).toEqual(["Claude额度，改用 Codex · gpt-6-luna"]);
+    expect(tokenSummary(ai.state.tokens, ai.state.switches)).toContain("改用 Codex");
+    expect(ai.currentModel("haiku")).toBe("codex:gpt-6-luna");
+  });
+
+  it("按设置的先后换：Codex 超时再换 Gemini", async () => {
+    const { ai, fake } = await session(
+      { claude: [{ raw: "", timedOut: true, exitCode: null }], codex: [{ raw: "", timedOut: true, exitCode: null }], gemini: ['{"g":1}'] },
+      [{ engine: "codex", model: "gpt-6-luna" }, { engine: "gemini", model: "gemini-4-neon-low" }],
+    );
+    expect(await ai.call("a", "p", "haiku")).toEqual({ g: 1 });
+    expect(fake.calls.map((call) => call.engine)).toEqual(["claude", "codex", "gemini"]);
+    expect(ai.state.switches).toHaveLength(2);
+  });
+
+  it("全部额度用尽才停下并暂停定时任务", async () => {
+    const { root, ai, fake } = await session({ claude: [quota], gemini: [{ raw: JSON.stringify({ status: "ERROR", error: "Individual quota reached" }), exitCode: 3 }] }, [{ engine: "gemini", model: "gemini-4-neon-low" }]);
+    expect(await ai.call("a", "p", "haiku")).toBeNull();
+    expect(await ai.call("b", "p", "haiku")).toBeNull();
+    expect(fake.calls).toHaveLength(2);
+    expect(ai.state.quotaHit).toBe(true);
+    expect(await readQuotaHold(root)).not.toBeNull();
+  });
+
+  it("输出不是 JSON 不换模型，同一家重试一次", async () => {
+    const { ai, fake } = await session({ claude: ["not json", '{"ok":2}'] }, [{ engine: "codex", model: "gpt-6-luna" }]);
+    expect(await ai.call("a", "p", "haiku")).toEqual({ ok: 2 });
+    expect(fake.calls.map((call) => call.engine)).toEqual(["claude", "claude"]);
+  });
+
+  it("备用模型的用量记账时带 engine", async () => {
+    const { root, ai } = await session({ claude: [quota], codex: ['{"ok":1}'] }, [{ engine: "codex", model: "gpt-6-luna" }]);
+    await ai.call("a", "p", "haiku");
+    const dir = path.join(runtimeDir(root), "ai-calls");
+    const [file] = await fs.readdir(dir);
+    const rows = (await fs.readFile(path.join(dir, file), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    expect(rows.at(-1)).toMatchObject({ engine: "codex", model: "gpt-6-luna", input: 200, cache_read: 100, output: 30 });
+  });
+
+  it("没装命令行的备用模型不进模型链", () => {
+    const chain = engineChain([{ engine: "codex", model: "gpt-6-luna" }, { engine: "gemini", model: "gemini-4-neon-low" }], { findBin: (engine) => (engine === "gemini" ? "/bin/agy" : null) });
+    expect(chain.map((link) => link.engine)).toEqual(["claude", "gemini"]);
   });
 });
 
@@ -186,6 +307,16 @@ describe("锁与防重复提交", () => {
 });
 
 describe("设置与定时", () => {
+  it("备用模型：每家一项、模型名按家校验", () => {
+    expect(normalizeSettings({}).fallbacks).toEqual([]);
+    expect(normalizeSettings({ fallbacks: [{ engine: "gemini", model: "gemini-4-neon-low" }, { engine: "gemini", model: "gemini-x" }, { engine: "codex", model: "sonnet" }, { engine: "cursor", model: "gpt-6" }] }).fallbacks)
+      .toEqual([{ engine: "gemini", model: "gemini-4-neon-low" }]);
+    const base = structuredClone(DEFAULT_SETTINGS);
+    expect(validateSettingsInput({ ...base, fallbacks: [{ engine: "codex", model: "gpt-6-luna" }] })).toEqual([]);
+    expect(validateSettingsInput({ ...base, fallbacks: [{ engine: "codex", model: "gemini-4" }] })[0]).toContain("gpt-");
+    expect(validateSettingsInput({ ...base, fallbacks: [{ engine: "codex", model: "gpt-6" }, { engine: "codex", model: "gpt-7" }] })[0]).toContain("重复");
+  });
+
   const at = (iso) => new Date(iso);
 
   it("每天：取今天已过的最后一个时刻", () => {
@@ -241,10 +372,11 @@ describe("设置与定时", () => {
     const spawn = async (_root, job) => { spawned.push(job); };
     const now = at("2026-10-10T10:00:00+09:00");
     await schedulerTick(root, now, spawn);
-    const page = await readSettingsPage(root, now);
+    const probe = async () => ({ codex: { found: false, models: [] }, gemini: { found: false, models: [] } });
+    const page = await readSettingsPage(root, now, probe);
     const next = structuredClone(page.settings);
     next.jobs.prices.times = ["09:30"];
-    const saved = await saveSettings(root, { settings: next, version: page.version }, now);
+    const saved = await saveSettings(root, { settings: next, version: page.version }, now, probe);
     expect(saved.ok).toBe(true);
     expect(await schedulerTick(root, at("2026-10-10T10:01:00+09:00"), spawn)).toEqual([]);
   });

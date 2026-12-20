@@ -747,7 +747,7 @@ export async function runPrices(opts) {
     }
 
     const dir = runDir(root, JOB, runTag);
-    ai = createAiSession({ root, job: JOB, runDir: dir, maxCalls: MAX_CALLS_PER_RUN, deadline: start.getTime() + RUN_BUDGET_MS, spawnImpl: opts.spawnImpl, sleep, now: clock, gapMs: 3000 });
+    ai = createAiSession({ root, job: JOB, runDir: dir, maxCalls: MAX_CALLS_PER_RUN, fallbacks: settings.fallbacks, deadline: start.getTime() + RUN_BUDGET_MS, spawnImpl: opts.spawnImpl, sleep, now: clock, gapMs: 3000 });
     let unitsTotal = 0;
     let unitsFailed = 0;
     const observationsBySlug = new Map();
@@ -954,7 +954,7 @@ export async function runPrices(opts) {
           currentResults,
         });
         await atomicWriteJson(path.join(base, DERIVED, "建议", `${runId}.json`), {
-          run_id: runId, generated_at: tokyoIso(clock()), model: models.judge,
+          run_id: runId, generated_at: tokyoIso(clock()), model: ai.currentModel(models.judge),
           sources: [...items.map((i) => `${RAW}/${ITEMS}/${i.slug}.json`), ...searches.map((s) => `${RAW}/${SEARCHES}/${s.slug}/${today}.json`)],
           items: checked.items, searches: checked.searches, rejected: checked.rejected,
         });
@@ -963,7 +963,7 @@ export async function runPrices(opts) {
     }
 
     const summary = `采集 ${unitsTotal - unitsFailed}/${unitsTotal} 成功`;
-    message = [summary, ...notes, ai.state.stopReason, skipNote, tokenSummary(ai.state.tokens)].filter(Boolean).join("；");
+    message = [summary, ...notes, ai.state.stopReason, skipNote, tokenSummary(ai.state.tokens, ai.state.switches)].filter(Boolean).join("；");
     if (unitsTotal > 0 && unitsFailed === unitsTotal) outcome = "failed";
     else if (unitsFailed > 0 || notes.length || skipped.length || ai.state.stopReason) outcome = "partial";
     else outcome = "ok";
